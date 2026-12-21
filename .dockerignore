@@ -1,0 +1,27 @@
+# Allow-list: only what the image needs is sent to the Docker build at all.
+# (The Dockerfile copies just requirements.txt, app/ and sample_docs/.)
+*
+!requirements.txt
+!app
+!sample_docs
+
+# Never in the image, even inside the allowed directories.
+**/__pycache__
+**/*.py[cod]
+**/.DS_Store
+**/.env
+**/.env.*
+**/test_questions_all.md
+
+# Not in the allow-list above, and listed so the intent is explicit:
+# secrets, the private evaluation material, local data and tooling.
+.env
+.env.*
+.venv
+.git
+.pytest_cache
+storage
+tests
+evaluation
+evaluation/answer_key.yaml
+evaluation/results

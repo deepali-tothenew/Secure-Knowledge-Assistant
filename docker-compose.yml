@@ -1,0 +1,63 @@
+# Start the REST API:        docker compose up --build
+# Run the MCP stdio server:  docker compose run --rm -T -e MCP_API_KEY=<your key> mcp
+#
+# Configuration comes from the environment of the shell that runs docker compose, or from a
+# .env file next to this file (read by Compose on the host to fill in ${...} below). The
+# .env file is never copied into the image.
+#
+#   OPENAI_API_KEY    required   OpenAI key (embeddings and chat)
+#   API_KEYS          required   "team=key,team=key"; teams: hr, finance, general; keys >= 16 chars
+#   REVOKED_API_KEYS  optional   "key,key"
+#   OPENAI_CHAT_MODEL optional   defaults to the application's built-in model
+#   MCP_API_KEY       mcp only   the caller identity of the stdio server; must be one of API_KEYS
+
+name: secure-knowledge-assistant
+
+x-app-environment: &app-environment
+  OPENAI_API_KEY: ${OPENAI_API_KEY:?set OPENAI_API_KEY in the environment or in a .env file next to docker-compose.yml}
+  API_KEYS: ${API_KEYS:?set API_KEYS (team=key,team=key) in the environment or in a .env file next to docker-compose.yml}
+  REVOKED_API_KEYS: ${REVOKED_API_KEYS:-}
+  OPENAI_CHAT_MODEL: ${OPENAI_CHAT_MODEL:-}
+
+# Non-root user (set in the image), no Linux capabilities, no privilege escalation, and a
+# read-only root filesystem. The only writable places are /tmp and the chroma-data volume.
+x-hardening: &hardening
+  init: true
+  read_only: true
+  tmpfs: ["/tmp"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  api:
+    <<: *hardening
+    build: .
+    image: secure-knowledge-assistant:latest
+    ports:
+      - "8000:8000"
+    environment: *app-environment
+    volumes:
+      - chroma-data:/opt/ska/storage
+    restart: unless-stopped
+    # The image's HEALTHCHECK calls GET /health. The API only answers once the documents are
+    # indexed, which on the first start (empty volume) takes a few embedding calls.
+
+  # The same image, run on demand over stdio (stdout carries the JSON-RPC protocol, the audit
+  # log goes to stderr). Not started by `docker compose up`.
+  mcp:
+    <<: *hardening
+    profiles: ["mcp"]
+    build: .
+    image: secure-knowledge-assistant:latest
+    command: ["python", "-m", "app.mcp_server"]
+    stdin_open: true
+    environment:
+      <<: *app-environment
+      MCP_API_KEY: ${MCP_API_KEY:-}
+    volumes:
+      - chroma-data:/opt/ska/storage
+    healthcheck:
+      disable: true
+
+volumes:
+  chroma-data:
