@@ -368,11 +368,6 @@ secure-knowledge-assistant/
 ### Key paths referenced in code
 
 - `app/agent.py:117` — `self._model = model or os.environ.get(CHAT_MODEL_ENV) or DEFAULT_CHAT_MODEL`
-- `app/retrieval.py:219` — creates OpenAI client from `OPENAI_API_KEY`
-- `app/retrieval.py:214` — embeds texts with `client.embeddings.create(model="text-embedding-3-small", ...)`
-- `app/mcp_server.py:142` — builds the MCP server; `resolve_team` falls back to `caller_team(api_keys)`
-- `evaluation/runner.py:930-932` — reads `chat_model`/`judge_model` from env, instantiates clients
-
 ---
 
 ## 10. Troubleshooting Summary
@@ -388,5 +383,147 @@ secure-knowledge-assistant/
 
 > Secrets: never read or expose `.env` values, API keys, passwords, or private answer keys. Use the placeholders above wherever a secret is referenced.
 
-*Last updated: 2026-12-20.*
 
+## Architecture Diagram
+
+```mermaid
+flowchart TD
+
+    %% REST API entry point
+    Client["Client - HTTP or cURL"]
+    API["FastAPI - app/main.py"]
+    Auth["API key authentication - ApiKeyStore"]
+    Team["Resolve caller team"]
+    Context["Set MCP authentication context - authenticated_as"]
+    Agent["Open LangGraph agent - open_agent"]
+
+    Client -->|"POST /ask and X-API-Key"| API
+    API --> Auth
+    Auth -->|"Authenticated team"| Team
+    Team --> Context
+    Context --> Agent
+
+    %% LangGraph workflow
+    subgraph Graph["LangGraph Agent - app/agent.py"]
+        direction TB
+        Route["Route question"]
+        Retrieve["Retrieve through MCP search_knowledge"]
+        Grade["Grade retrieved sections"]
+        Check{"Rewrite count less than 1?"}
+        Rewrite["Rewrite search query"]
+        Generate["Generate grounded answer"]
+        Answer["Answer with citations"]
+        Refuse["Fixed refusal"]
+
+        Route -->|"Search"| Retrieve
+        Route -->|"Refuse"| Refuse
+        Retrieve --> Grade
+        Grade -->|"Relevant"| Generate
+        Grade -->|"Not relevant"| Check
+        Check -->|"Yes"| Rewrite
+        Rewrite --> Retrieve
+        Check -->|"No"| Refuse
+        Generate -->|"Valid answer and citations"| Answer
+        Generate -->|"Unsupported answer"| Refuse
+    end
+
+    Agent --> Route
+
+    %% MCP server and authentication
+    subgraph MCP["MCP Server - app/mcp_server.py"]
+        direction TB
+        MCPCall["AuditedMCPServer.call_tool"]
+        Caller["Resolve authenticated caller team"]
+        Tools["MCP tools"]
+        Search["search_knowledge"]
+        Section["get_document_section"]
+        Sources["list_sources"]
+        MCPAudit["MCP audit record"]
+
+        MCPCall --> Caller
+        Caller --> Tools
+        Tools --> Search
+        Tools --> Section
+        Tools --> Sources
+        MCPCall --> MCPAudit
+    end
+
+    Retrieve -->|"In-process MCP tool call"| MCPCall
+
+    %% Standalone MCP authentication
+    MCPKey["MCP_API_KEY"]
+    KeyStore["ApiKeyStore validation"]
+    Stdio["Standalone MCP stdio client"]
+
+    Stdio --> MCPCall
+    MCPKey --> KeyStore
+    KeyStore -->|"Process identity"| Caller
+
+    %% Hybrid retrieval
+    subgraph Retrieval["Hybrid Retrieval - app/retrieval.py"]
+        direction TB
+        Filter["Team access and superseded-version filter"]
+        Chroma[("Persistent ChromaDB collection: sections")]
+        Semantic["Semantic search"]
+        BM25["BM25 keyword search"]
+        RRF["Reciprocal Rank Fusion - K=60"]
+        Ranked["Ranked sections"]
+
+        Filter --> Chroma
+        Chroma --> Semantic
+        Chroma --> BM25
+        Semantic --> RRF
+        BM25 --> RRF
+        RRF --> Ranked
+    end
+
+    Search --> Filter
+    Section --> Filter
+    Sources --> Filter
+    Ranked -->|"Retrieved sections"| Grade
+
+    %% Document indexing
+    subgraph Indexing["Document Indexing"]
+        Docs["Source Markdown documents"]
+        Ingest["ingest_documents"]
+        Split["Parse metadata and split into sections"]
+        Index["Retriever.index"]
+        Embed["OpenAI embeddings API"]
+
+        Docs --> Ingest
+        Ingest --> Split
+        Split --> Index
+        Index --> Embed
+    end
+
+    Embed -->|"Stored vectors"| Chroma
+
+    %% OpenAI chat model
+    LLM["OpenAI chat model"]
+    Route -.-> LLM
+    Grade -.-> LLM
+    Rewrite -.-> LLM
+    Generate -.-> LLM
+
+    %% API response and auditing
+    Response["REST response - POST /ask"]
+    APIAudit["API audit record"]
+
+    Answer --> Response
+    Refuse --> Response
+    Response --> Client
+    API --> APIAudit
+
+    %% Styling
+    classDef api fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    classDef storage fill:#f3e5f5,stroke:#7b1fa2,stroke-width:2px
+    classDef workflow fill:#e8f5e9,stroke:#388e3c,stroke-width:2px
+    classDef mcp fill:#fff3e0,stroke:#fb8c00,stroke-width:2px
+
+    class API,Auth,Team,Context,Response api
+    class Chroma storage
+    class Graph workflow
+    class MCPCall,Caller,Tools,Search,Section,Sources,MCPAudit mcp
+```
+
+*Last updated: 2026-12-21.*
